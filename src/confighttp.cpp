@@ -4012,6 +4012,41 @@ namespace confighttp {
    *
    * @api_examples{/api/logs| GET| null}
    */
+  void getMicStatus(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    try {
+      const auto status = stream::get_mic_status();
+      const bool configured = !config::audio.mic_sink.empty();
+      bool endpoint_present = false;
+      if (configured) {
+        if (status.mic_active || status.capture_switched) {
+          endpoint_present = true;
+        } else if (auto control = platf::audio_control()) {
+          endpoint_present = control->is_sink_available(config::audio.mic_sink);
+        }
+      }
+
+      nlohmann::json out;
+      out["configured"] = configured;
+      out["endpoint_present"] = endpoint_present;
+      out["session_active"] = status.session_active;
+      out["mic_active"] = status.mic_active;
+      if (status.has_last_session) {
+        out["last_session"] = {
+          {"packets_received", status.last_packets_received},
+          {"frames_written", status.last_frames_written},
+        };
+      }
+
+      send_response(response, out);
+    } catch (...) {
+      bad_request(response, request, "Failed to evaluate mic passthrough status");
+    }
+  }
+
   void getLogs(resp_https_t response, req_https_t request) {
     if (!authenticate(response, request)) {
       return;
@@ -5426,6 +5461,7 @@ namespace confighttp {
     register_api_route("^/api/otp$", "POST", getOTP);
     register_api_route("^/api/apps$", "GET", getApps);
     register_api_route("^/api/logs$", "GET", getLogs);
+    register_api_route("^/api/mic-status$", "GET", getMicStatus);
     register_api_route("^/api/browse$", "GET", browseDirectory);
     register_api_route("^/api/csrf-token$", "GET", getCSRFToken);
     register_api_route("^/api/apps$", "POST", saveApp);

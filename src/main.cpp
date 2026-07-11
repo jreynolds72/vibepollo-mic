@@ -196,6 +196,14 @@ int main(int argc, char *argv[]) {
   }
   BOOST_LOG(info) << "Effective min_log_level=" << config::sunshine.min_log_level;
 
+  // Log mic passthrough configuration for diagnostics
+  if (!config::audio.mic_sink.empty()) {
+    BOOST_LOG(info) << "[mic] mic_sink = \"" << config::audio.mic_sink << "\"";
+    BOOST_LOG(info) << "[mic] mic_capture_device = \"" << config::audio.mic_capture_device << "\"";
+  } else {
+    BOOST_LOG(info) << "[mic] mic_sink not configured — mic passthrough will be disabled";
+  }
+
   // Log publisher metadata
   log_publisher_data();
 

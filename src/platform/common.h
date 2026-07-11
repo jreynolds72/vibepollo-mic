@@ -546,6 +546,16 @@ namespace platf {
     virtual ~mic_t() = default;
   };
 
+  // Snapshot of the Windows default capture (input/microphone) endpoints across
+  // all three roles, so mic passthrough can restore the user's original mic
+  // after temporarily switching the default input to the Steam Streaming
+  // Microphone capture endpoint.
+  struct capture_snapshot_t {
+    std::wstring console_id;
+    std::wstring comms_id;
+    std::wstring multimedia_id;
+  };
+
   class audio_control_t {
   public:
     virtual int set_sink(const std::string &sink) = 0;
@@ -571,6 +581,30 @@ namespace platf {
      *        device is currently present.
      */
     virtual void reset_default_device(const std::string &preferred_device = {}) {}
+
+    // --- Mic passthrough: default-capture (input) redirection -------------
+    // Record the current default capture endpoints (all roles) so they can be
+    // restored once the streaming session ends.
+    virtual capture_snapshot_t snapshot_capture_defaults() { return {}; }
+    // Switch the Windows default capture device (all roles) to device_name so
+    // that apps like Discord (set to "Default") automatically pick up the
+    // Steam Streaming Microphone endpoint the client's mic gets rendered to.
+    virtual void switch_capture_to(const std::string &device_name) {}
+    // Restore the default capture endpoints captured by snapshot_capture_defaults().
+    virtual void restore_capture_from(const capture_snapshot_t &snapshot) {}
+    virtual std::string get_current_default_capture_name() { return {}; }
+    // Fallback used at startup if the default capture device was left pointed
+    // at the mic redirect endpoint from a prior crashed/killed session.
+    virtual void reset_default_capture_to_first_real() {}
+
+    // --- Mic passthrough: render endpoint (Steam Streaming Microphone) -----
+    // Opens the configured mic_sink WASAPI render endpoint for writing decoded
+    // client mic audio. Returns 0 on success.
+    virtual int init_mic_redirect_device() { return -1; }
+    virtual void release_mic_redirect_device() {}
+    // Writes count mono float PCM samples (48kHz) to the mic redirect device.
+    // Returns a negative value if the device needs to be reinitialized.
+    virtual int write_mic_pcm(const float *samples, std::uint32_t count) { return -1; }
 
     virtual ~audio_control_t() = default;
   };

@@ -24,6 +24,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "utf_utils.h"
+#include "vibepollo_vmic.h"
 
 // Must be the last included file
 // clang-format off
@@ -1226,6 +1227,217 @@ namespace platf::audio {
       reset_default_device_impl(false, {});
     }
 
+    // --- Mic passthrough: render endpoint (Steam Streaming Microphone) -----
+
+    int init_mic_redirect_device() override {
+      if (mic_redirect_device) {
+        return 0;
+      }
+
+      auto device = std::make_unique<vibepollo_vmic_t>();
+      if (device->init() != 0) {
+        return -1;
+      }
+
+      mic_redirect_device = std::move(device);
+      return 0;
+    }
+
+    void release_mic_redirect_device() override {
+      mic_redirect_device.reset();
+    }
+
+    int write_mic_pcm(const float *samples, std::uint32_t count) override {
+      if (!mic_redirect_device) {
+        return -1;
+      }
+
+      return mic_redirect_device->write_pcm(samples, count);
+    }
+
+    // --- Mic passthrough: default-capture (input) redirection -------------
+
+    audio_control_t::match_fields_list_t match_capture_device(const std::wstring &name) {
+      return {
+        {match_field_e::device_id, name},
+        {match_field_e::device_friendly_name, name},
+        {match_field_e::device_description, name},
+        {match_field_e::adapter_friendly_name, name},
+      };
+    }
+
+    /**
+     * @brief Search for a currently-present capture (input) device_id using multiple match fields.
+     * Mirrors find_device_id() but enumerates eCapture endpoints instead of eRender.
+     */
+    std::optional<matched_field_t> find_capture_device_id(const match_fields_list_t &match_list) {
+      if (match_list.empty()) {
+        return std::nullopt;
+      }
+
+      collection_t collection;
+      auto status = device_enum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection);
+      if (FAILED(status)) {
+        BOOST_LOG(error) << "Couldn't enumerate capture endpoints: [0x"sv << util::hex(status).to_string_view() << ']';
+        return std::nullopt;
+      }
+
+      UINT count = 0;
+      collection->GetCount(&count);
+
+      std::vector<std::wstring> matched(match_list.size());
+      for (auto x = 0; x < count; ++x) {
+        audio::device_t device;
+        collection->Item(x, &device);
+
+        audio::wstring_t wstring_id;
+        device->GetId(&wstring_id);
+        std::wstring device_id = wstring_id.get();
+
+        audio::prop_t prop;
+        device->OpenPropertyStore(STGM_READ, &prop);
+
+        prop_var_t adapter_friendly_name;
+        prop_var_t device_friendly_name;
+        prop_var_t device_desc;
+
+        prop->GetValue(PKEY_Device_FriendlyName, &device_friendly_name.prop);
+        prop->GetValue(PKEY_DeviceInterface_FriendlyName, &adapter_friendly_name.prop);
+        prop->GetValue(PKEY_Device_DeviceDesc, &device_desc.prop);
+
+        for (size_t i = 0; i < match_list.size(); i++) {
+          if (matched[i].empty()) {
+            const wchar_t *match_value = nullptr;
+            switch (match_list[i].first) {
+              case match_field_e::device_id:
+                match_value = device_id.c_str();
+                break;
+              case match_field_e::device_friendly_name:
+                match_value = device_friendly_name.prop.pwszVal;
+                break;
+              case match_field_e::adapter_friendly_name:
+                match_value = adapter_friendly_name.prop.pwszVal;
+                break;
+              case match_field_e::device_description:
+                match_value = device_desc.prop.pwszVal;
+                break;
+            }
+            if (match_value && std::wcscmp(match_value, match_list[i].second.c_str()) == 0) {
+              matched[i] = device_id;
+            }
+          }
+        }
+      }
+
+      for (size_t i = 0; i < match_list.size(); i++) {
+        if (!matched[i].empty()) {
+          return matched_field_t(match_list[i].first, matched[i]);
+        }
+      }
+
+      return std::nullopt;
+    }
+
+    std::wstring get_default_capture_id(ERole role) {
+      audio::device_t dev;
+      if (FAILED(device_enum->GetDefaultAudioEndpoint(eCapture, role, &dev)) || !dev) {
+        return {};
+      }
+
+      audio::wstring_t id;
+      if (FAILED(dev->GetId(&id))) {
+        return {};
+      }
+
+      return std::wstring(id.get());
+    }
+
+    platf::capture_snapshot_t snapshot_capture_defaults() override {
+      platf::capture_snapshot_t snap;
+      snap.console_id = get_default_capture_id(eConsole);
+      snap.comms_id = get_default_capture_id(eCommunications);
+      snap.multimedia_id = get_default_capture_id(eMultimedia);
+      return snap;
+    }
+
+    void switch_capture_to(const std::string &device_name) override {
+      auto matched = find_capture_device_id(match_capture_device(utf_utils::from_utf8(device_name)));
+      if (!matched) {
+        BOOST_LOG(warning) << "[mic] Capture device not found for switch: "sv << device_name;
+        return;
+      }
+
+      for (int x = 0; x < (int) ERole_enum_count; ++x) {
+        policy->SetDefaultEndpoint(matched->second.c_str(), (ERole) x);
+      }
+    }
+
+    void restore_capture_from(const platf::capture_snapshot_t &snapshot) override {
+      auto restore_role = [&](const std::wstring &id, ERole role) {
+        if (id.empty()) {
+          return;
+        }
+        policy->SetDefaultEndpoint(id.c_str(), role);
+      };
+
+      restore_role(snapshot.console_id, eConsole);
+      restore_role(snapshot.comms_id, eCommunications);
+      restore_role(snapshot.multimedia_id, eMultimedia);
+    }
+
+    std::string get_current_default_capture_name() override {
+      audio::device_t dev;
+      if (FAILED(device_enum->GetDefaultAudioEndpoint(eCapture, eConsole, &dev)) || !dev) {
+        return {};
+      }
+
+      audio::prop_t prop;
+      if (FAILED(dev->OpenPropertyStore(STGM_READ, &prop)) || !prop) {
+        return {};
+      }
+
+      prop_var_t name;
+      if (FAILED(prop->GetValue(PKEY_Device_FriendlyName, &name.prop)) || !name.prop.pwszVal) {
+        return {};
+      }
+
+      return utf_utils::to_utf8(name.prop.pwszVal);
+    }
+
+    void reset_default_capture_to_first_real() override {
+      collection_t collection;
+      if (FAILED(device_enum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &collection))) {
+        return;
+      }
+
+      UINT count = 0;
+      collection->GetCount(&count);
+
+      for (UINT x = 0; x < count; ++x) {
+        audio::device_t device;
+        collection->Item(x, &device);
+
+        audio::wstring_t wstring_id;
+        device->GetId(&wstring_id);
+
+        audio::prop_t prop;
+        device->OpenPropertyStore(STGM_READ, &prop);
+
+        prop_var_t adapter_friendly_name;
+        prop->GetValue(PKEY_DeviceInterface_FriendlyName, &adapter_friendly_name.prop);
+
+        // Skip our own mic redirect endpoint and other Steam Streaming devices.
+        if (adapter_friendly_name.prop.pwszVal && std::wcsstr(adapter_friendly_name.prop.pwszVal, L"Steam Streaming")) {
+          continue;
+        }
+
+        for (int x = 0; x < (int) ERole_enum_count; ++x) {
+          policy->SetDefaultEndpoint(wstring_id.get(), (ERole) x);
+        }
+        return;
+      }
+    }
+
   private:
     bool is_default_device(const std::wstring &device_id) {
       auto current_default_dev = default_device(device_enum);
@@ -1626,6 +1838,7 @@ namespace platf::audio {
     policy_t policy;
     audio::device_enum_t device_enum;
     std::string assigned_sink;
+    std::unique_ptr<mic_redirect_backend_t> mic_redirect_device;
   };
 }  // namespace platf::audio
 
